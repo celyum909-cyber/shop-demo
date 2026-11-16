@@ -70,6 +70,7 @@ a{color:var(--link)}
     <li>Card payments from your customers go to your own Stripe account and bank. We never hold your money.</li>
     <li>You set up your Stripe account yourself from the owner app. It is between you and Stripe, under Stripe's terms.</li>
     <li>Your shop takes card orders once your Stripe account is set up and approved.</li>
+    <li><b>14 days to set up payments.</b> You have 14 days from signing up to get card payments switched on. If they aren't on by then, your customers see a "coming soon" page instead of your shop until they are. Your owner app, products and members stay as they are, and your shop opens again as soon as Stripe approves your account. Shops on Pro aren't paused. We may give you more time if you ask.</li>
   </ul>
 
   <h3>No surcharge on your customers</h3>
@@ -146,7 +147,7 @@ a{color:var(--link)}
 </main>
 <script>
 // Fill these in once.
-const PROVIDER = { name: 'Celyum Digital Solutions', email: 'marcelo@celyumdigitalsolutions.com', state: 'New York', effective: '2026-11-12', reviewed: false };
+const PROVIDER = { name: 'Celyum Digital Solutions', email: 'marcelo@celyumdigitalsolutions.com', state: 'New York', effective: '2026-11-16', reviewed: false };
 (function () { try { const t = localStorage.getItem('shop-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t } catch (e) {} })();
 const set = (f, v) => document.querySelectorAll(`[data-f="${f}"]`).forEach(el => { el.textContent = v });
 if (PROVIDER.name) { set('provider', PROVIDER.name); document.title = `Terms for shop owners · ${PROVIDER.name}` }
