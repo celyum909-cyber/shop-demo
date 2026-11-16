@@ -82,7 +82,7 @@ async function load() {
       <td>${esc(s.email)}<br><small>${s.ownerPassword ? 'password set' : 'no password yet'}</small></td>
       <td>${day(s.created)}</td>
       <td><span class="badge ${s.state === 'pro' ? 'pro' : ''}">${s.state === 'pro' ? 'Pro' : 'Free'}</span>${s.proUntil ? `<br><small>to ${day(s.proUntil)}</small>` : ''}</td>
-      <td><span class="badge ${s.payments}">${{ on: 'On', started: 'Started', none: 'Not set up' }[s.payments]}</span></td>
+      <td><span class="badge ${s.payments}">${{ on: 'On', started: 'Started', none: 'Not set up' }[s.payments]}</span>${s.payments === 'on' || s.state === 'pro' ? '' : `<br><small>${s.paused ? '<b>Paused</b> since' : 'Deadline'} ${day(s.deadline)}</small><br><button class="alt small" type="button" data-extend="${esc(s.slug)}">+14 days</button>`}</td>
       <td>${money(s.fees30)}<br><small>${s.feeOrders30} order${s.feeOrders30 === 1 ? '' : 's'}</small></td>
       <td><button class="alt small" type="button" data-reset="${esc(s.slug)}">Reset password</button><div data-code="${esc(s.slug)}"></div></td></tr>`).join('')
       : '<tr><td colspan="7" style="color:var(--muted)">No shops yet. They show up here as soon as someone signs up.</td></tr>';
@@ -90,6 +90,12 @@ async function load() {
 }
 $('#auth').addEventListener('submit', e => { e.preventDefault(); load() });
 $('#rows').addEventListener('click', async e => {
+  const x = e.target.closest('[data-extend]');
+  if (x) {
+    try { const d = await call(`/api/mars/shops/${x.dataset.extend}/extend`, { method: 'POST', body: '{}' }); say($('#rmsg'), `/${x.dataset.extend} now has until ${day(d.deadline)} to set up card payments.`, true); load() }
+    catch (err) { say($('#rmsg'), err.message) }
+    return;
+  }
   const b = e.target.closest('[data-reset]'); if (!b) return;
   const slug = b.dataset.reset;
   if (!confirm(`Reset the owner password for /${slug}? Their current password stops working, and you'll get a one-time setup code to give them.`)) return;

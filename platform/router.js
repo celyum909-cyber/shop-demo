@@ -47,6 +47,28 @@ function tenantEnv(env, slug, origin, rec) {
   return { ...env, SHOP: prefixKV(env.SHOP, `s:${slug}:`), SITE_URL: `${origin}/${slug}/`, API_BASE: `${origin}/api/${slug}`, ADMIN_PASSWORD: rec?.setupCode || '', TENANT: slug };
 }
 
+// New shops get 14 days to turn on card payments. After that the customer shop shows a
+// "coming soon" page until payments are on (or the shop is on Pro). The owner app keeps working.
+const SETUP_DAYS = 14;
+const deadlineOf = rec => rec?.deadline || (rec?.created || 0) + SETUP_DAYS * DAY;
+async function shopStatus(env, slug, origin, rec) {
+  const te = tenantEnv(env, slug, origin, rec);
+  const plan = await refreshPayments(te, await getPlan(te));
+  const ready = !!(plan?.paymentsOn || plan?.pro), deadline = deadlineOf(rec);
+  return { ready, deadline, paused: !ready && Date.now() > deadline };
+}
+function comingSoonPage(cfg) {
+  const s = cfg.store || {}, brand = HEX.test(s.brandColor || '') ? s.brandColor : '#072448';
+  const logo = s.logo ? `<img src="${escHtml(s.logo)}" alt="">` : escHtml(s.initials || (s.name || 'S').slice(0, 2).toUpperCase());
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="${brand}">
+<title>${escHtml(s.name || 'Shop')} · Coming soon</title><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="apple-touch-icon.png">
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,-apple-system,sans-serif;background:${brand};color:#fff;text-align:center;padding:24px;box-sizing:border-box}
+.logo{width:88px;height:88px;border-radius:22px;background:#fff;color:${brand};display:grid;place-items:center;margin:0 auto 20px;font-weight:800;font-size:30px;overflow:hidden}.logo img{width:100%;height:100%;object-fit:cover}
+h1{margin:0 0 10px;font-size:28px}p{margin:0 auto;max-width:340px;font-size:17px;line-height:1.45;opacity:.9}</style></head>
+<body><main><div class="logo">${logo}</div><h1>${escHtml(s.name || 'This shop')}</h1><p>Our shop app is coming soon. Check back shortly.</p></main></body></html>`;
+  return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' } });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -184,10 +206,19 @@ async function marsApi(request, env, sub) {
     const rows = top.map((s, i) => {
       const p = plans[i] || {}, st = planState(p), f = fees[p.account] || { amount: 0, count: 0 };
       return { ...s, state: st.state, proUntil: st.proCurrentPeriodEnd || null, payments: p.account ? (p.paymentsOn ? 'on' : 'started') : 'none',
-        ownerPassword: !!pws[i], fees30: Math.round(f.amount * 100) / 100, feeOrders30: f.count };
+        ownerPassword: !!pws[i], deadline: deadlineOf(s), paused: !(p.paymentsOn || p.pro) && Date.now() > deadlineOf(s), fees30: Math.round(f.amount * 100) / 100, feeOrders30: f.count };
     });
     const total = rows.reduce((a, r) => a + r.fees30, 0);
     return json({ shops: rows, count: shops.length, fees30: Math.round(total * 100) / 100, pro: rows.filter(r => r.state === 'pro').length, feeError }, 200, { 'Cache-Control': 'no-store' });
+  }
+  const ext = sub.match(/^\/shops\/([a-z0-9-]+)\/extend$/);
+  if (request.method === 'POST' && ext) {
+    const rec = await env.SHOP.get('shopidx:' + ext[1], 'json');
+    if (!rec) return json({ error: 'Shop not found' }, 404);
+    const next = { ...rec, deadline: Math.max(Date.now(), deadlineOf(rec)) + SETUP_DAYS * DAY };
+    await env.SHOP.put('shopidx:' + ext[1], JSON.stringify(next), { metadata: { name: rec.name, email: rec.email, created: rec.created, deadline: next.deadline } });
+    shopIndexCache.delete(ext[1]);
+    return json({ ok: true, deadline: next.deadline });
   }
   const m = sub.match(/^\/shops\/([a-z0-9-]+)\/reset-password$/);
   if (request.method === 'POST' && m) {
@@ -197,7 +228,7 @@ async function marsApi(request, env, sub) {
     const code = [...bytes].map(x => abc[x % abc.length]).join('');
     await env.SHOP.delete(`s:${m[1]}:owner-password`);
     const next = { ...rec, setupCode: code, setupCodeAt: Date.now() };
-    await env.SHOP.put('shopidx:' + m[1], JSON.stringify(next), { metadata: { name: rec.name, email: rec.email, created: rec.created } });
+    await env.SHOP.put('shopidx:' + m[1], JSON.stringify(next), { metadata: { name: rec.name, email: rec.email, created: rec.created, deadline: rec.deadline } });
     shopIndexCache.delete(m[1]);
     return json({ ok: true, code });
   }
@@ -226,7 +257,8 @@ async function shopConfigFor(env, slug, origin) {
 }
 async function shopPage(env, slug, rest, origin, rec) {
   if (rest === '/' || rest === '/index.html' || rest === '/shop.html') {
-    const cfg = await shopConfigFor(env, slug, origin);
+    const [cfg, st] = await Promise.all([shopConfigFor(env, slug, origin), shopStatus(env, slug, origin, rec)]);
+    if (st.paused) return comingSoonPage(cfg);
     const html = PAGES['shop.html'].replace(/(<script[^>]*id=["']shop-config["'][^>]*>)[\s\S]*?(<\/script>)/i, (_, a, b) => a + escJson(cfg) + b)
       .replace(/<title>[^<]*<\/title>/, `<title>${escHtml(cfg.store.name)}</title>`)
       .replace('href="apple-touch-icon.png"', `href="apple-touch-icon.png${cfg.store.logo ? '?' + (cfg.store.logo.split('?')[1] || '') : ''}"`);
@@ -246,7 +278,7 @@ async function shopPage(env, slug, rest, origin, rec) {
     return new Response(JSON.stringify(m), { headers: { 'Content-Type': 'application/manifest+json', 'Cache-Control': 'no-cache' } });
   }
   if (rest === '/owner/') {
-    const html = PAGES['owner.html'].replace("const SHOP_API = '';", `const SHOP_API = ${JSON.stringify(`${origin}/api/${slug}`)}; const SHOP_SLUG = ${JSON.stringify(slug)}; const SHOP_URL = ${JSON.stringify(`${origin}/${slug}/`)};`);
+    const html = PAGES['owner.html'].replace("const SHOP_API = '';", `const SHOP_API = ${JSON.stringify(`${origin}/api/${slug}`)}; const SHOP_SLUG = ${JSON.stringify(slug)}; const SHOP_URL = ${JSON.stringify(`${origin}/${slug}/`)}; const SHOP_DEADLINE = ${deadlineOf(rec)};`);
     return page('owner.html', html);
   }
   if (rest === '/owner/sw.js') return page('owner-sw.js');

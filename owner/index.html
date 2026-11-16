@@ -37,6 +37,8 @@ label{display:block;font-size:13px;font-weight:600;margin:12px 0 5px}
 input[type=text],input[type=password],input[type=number],input[type=date],select{width:100%;min-height:46px;border:1px solid var(--line);border-radius:11px;padding:10px 12px;background:var(--panel);font-size:16px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .hint{margin:4px 0 8px;font-size:13px;opacity:.75}
+.deadline{margin:6px 0 12px;padding:10px 12px;border-radius:10px;background:#fff6dc;color:#5c4400;font-size:14px;line-height:1.4}
+.deadline.late{background:#ffe3e0;color:#7a1c12}
 .logo-row{display:flex;align-items:center;gap:14px}
 .logo-prev{width:72px;height:72px;border-radius:16px;background:var(--brand);color:#fff;display:grid;place-items:center;font-weight:800;font-size:22px;overflow:hidden;flex:none;box-shadow:0 1px 4px rgba(0,0,0,.15)}
 .logo-prev img{width:100%;height:100%;object-fit:cover}
@@ -233,6 +235,7 @@ input[type=color]{width:100%;height:46px;border:1px solid var(--line);border-rad
     <!-- Self-serve shops only: what to do next -->
     <section class="card hidden" id="start-card">
       <h2>Getting started</h2>
+      <p class="deadline hidden" id="start-deadline"></p>
       <ol class="steps" id="start-steps"></ol>
     </section>
 
@@ -588,8 +591,16 @@ function renderStart() {
     [!!catalog.store.address || !!catalog.store.phone, 'Fill in your shop details: address, hours and phone.'],
     [false, 'Print your counter sign from "Your QR codes" and put it by the register.'],
   ];
-  const card = $('#start-card');
-  if (steps.slice(0, 3).every(s => s[0])) { card.classList.add('hidden'); return }
+  const card = $('#start-card'), dl = $('#start-deadline');
+  const ready = !!(plan && (plan.payments?.on || plan.state === 'pro'));
+  if (!ready && typeof SHOP_DEADLINE === 'number') {
+    const left = Math.ceil((SHOP_DEADLINE - Date.now()) / 864e5), when = longDate(SHOP_DEADLINE);
+    dl.className = 'deadline' + (left <= 3 ? ' late' : '');
+    dl.textContent = left <= 0
+      ? 'Your shop is paused. Customers see a "coming soon" page until you set up card payments. Set them up below and it opens again right away.'
+      : `${left} day${left === 1 ? '' : 's'} left to set up card payments. If they aren't on by ${when}, customers will see a "coming soon" page until they are.`;
+  } else dl.className = 'deadline hidden';
+  if (steps.slice(0, 3).every(s => s[0]) && ready) { card.classList.add('hidden'); return }
   card.classList.remove('hidden');
   $('#start-steps').innerHTML = steps.map(([done, text], i) => `<li class="${done ? 'done' : ''}"><span class="dot">${done ? '✓' : i + 1}</span><span>${esc(text)}</span></li>`).join('');
 }
