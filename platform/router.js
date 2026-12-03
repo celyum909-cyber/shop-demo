@@ -16,7 +16,7 @@ const RESERVED = new Set(['api', 'signup', 'mars', 'store', 'join', 'checkout', 
   'www', 'app', 'owner', 'help', 'shops', 'static', 'celyum', 'index', 'support', 'about', 'pricing', 'demo', 'test', 'account', 'dashboard']);
 const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 // The old single-shop API at the root (the original demo shop and its GitHub pages).
-const LEGACY = /^\/(store|join|checkout|login|photo\/.+|admin\/.+|mars\/.+)\/?$/;
+const LEGACY = /^\/(store|join|join\/verify|rewards|rewards\/claim|checkout|login|photo\/.+|admin\/.+|mars\/.+)\/?$/;
 const SIGNUPS_PER_IP_PER_DAY = 5;
 
 const shopIndexCache = new Map(); // slug -> { rec, at }

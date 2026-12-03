@@ -627,8 +627,20 @@ function deviceId() {
 }
 function finishOrder(o) {
   cart = []; saveCart();
+  lastOrder = o; cartView = 'done';
+  if (R.enabled && API && !o.practice && member?.token) {
+    // Pro shops keep members' cards on the shop's system: ask it, so the punch comes from the paid order.
+    const before = rw.earned;
+    show('cart');
+    syncCard().then(synced => {
+      if (synced) { const earned = rw.earned - before, now = punchesFor(onCard()); o.punch = { earned, now, full: now >= R.punches }; fresh = earned > 0 ? Math.max(0, now - earned) : -1 }
+      else o.punch = earnPunches(o.key || o.id, o.spent, o.practice);
+      if (lastOrder === o && cartView === 'done' && $('#view-cart').classList.contains('active')) show('cart');
+    });
+    return;
+  }
   o.punch = earnPunches(o.key || o.id, o.spent, o.practice);
-  lastOrder = o; cartView = 'done'; show('cart');
+  show('cart');
 }
 // Orders are changed or cancelled through the shop itself, by phone or in person.
 function changeOrderText() {
@@ -667,6 +679,24 @@ function earnPunches(id, spent, practice) {
   store('rewards', rw); fresh = now > before ? before : -1; renderDot();
   return { earned, now, full: now >= R.punches };
 }
+// ---------- Synced cards (Pro shops) ----------
+// The shop keeps a member's card so it follows them to a new phone. This phone keeps a copy for showing it.
+let cardSynced = false;
+async function syncCard(claim) {
+  if (!API || !member?.token || !R.enabled) return false;
+  try {
+    const r = await fetch(API + (claim ? '/rewards/claim' : '/rewards'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: member.email, token: member.token, local: rw.synced ? undefined : { earned: rw.earned, claimed: rw.claimed, orders: rw.orders } }) });
+    const d = await r.json().catch(() => ({}));
+    if (d.rejoin) { delete member.token; store('member', member); return false }
+    if (!d.synced || !d.card) return false;
+    const c = d.card;
+    rw = { ...rw, synced: true, earned: c.earned, claimed: c.claimed, orders: c.orders.map(o => ({ id: o.id, at: o.at, spent: o.spent, punches: o.punches })) };
+    store('rewards', rw); cardSynced = true; renderDot();
+    if (claim && !r.ok) throw new Error(d.error || 'Could not mark it claimed');
+    return true;
+  } catch (err) { if (claim) throw err; return false }
+}
 function renderDot() { $('#tab-rewards .dot').hidden = !(R.enabled && punchesFor(onCard()) >= R.punches) }
 const check = '<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
 function renderRewards() {
@@ -689,12 +719,17 @@ function renderRewards() {
   ${full ? `<div class="ready"><h3>You've earned a ${esc(R.reward)}!</h3><p>Show this screen at the counter to claim it.</p>${d > R.punches ? `<p>${d - R.punches} extra punch${d - R.punches > 1 ? 'es carry' : ' carries'} over to your next card.</p>` : ''}<button class="ghost" type="button" id="claim">Staff: mark as claimed</button></div>` : ''}
   <h2 class="section">How it works</h2><ol class="how"><li>Shop in the app.</li><li>Each order of ${whole(R.punchValue)} or more earns one punch, however big the order (after discounts, not counting shipping).</li><li>${R.punches} punches = a ${esc(R.reward)}.</li></ol>
   <h2 class="section">Your orders</h2>${rw.orders.length ? `<ul class="history">${rw.orders.slice(0, 8).map(o => `<li><span>${new Date(o.at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} · ${money(o.spent)}${o.practice ? ' (practice)' : ''}</span><span>${o.punches ? `+${o.punches}` : '—'}</span></li>`).join('')}</ul>` : '<p class="fine" style="text-align:left">No orders yet. Your first order starts the card.</p>'}
-  <p class="fine">${API ? 'Only paid orders earn punches.' : 'Practice mode: test orders earn punches so you can see the card work.'} Your card is saved on this phone.</p>`;
+  <p class="fine">${API ? 'Only paid orders earn punches.' : 'Practice mode: test orders earn punches so you can see the card work.'} ${cardSynced ? 'Your card is saved to your membership, so it follows you to a new phone. Just join again there with the same email.' : live.cardsSynced && !isMember() ? 'Your card is saved on this phone. Join as a member and it follows you to a new phone too.' : 'Your card is saved on this phone.'}</p>`;
   fresh = -1;
 }
 $('#view-rewards').addEventListener('click', e => {
   const b = e.target.closest('#claim'); if (!b) return;
   if (!b.classList.contains('arm')) { b.classList.add('arm'); b.textContent = 'Tap again to confirm'; clearTimeout(armT); armT = setTimeout(() => { b.classList.remove('arm'); b.textContent = 'Staff: mark as claimed' }, 4000); return }
+  if (cardSynced) {
+    b.disabled = true; b.textContent = 'Saving…';
+    syncCard(true).then(() => renderRewards()).catch(err => { b.disabled = false; b.textContent = 'Staff: mark as claimed'; toast(err.message, false) });
+    return;
+  }
   rw.claimed++; store('rewards', rw); renderDot(); renderRewards();
 });
 
@@ -705,7 +740,7 @@ function renderMembers() {
   if (!M.enabled) { v.innerHTML = shareBlock() + info; return }
   const pct = Number(live.memberPercent) || 0;
   if (isMember()) {
-    v.innerHTML = `<div class="mcard"><small>${esc(S.name)} member</small><h3>${esc(member.name || 'Welcome back')}</h3><p>${esc(member.email)}</p><p>Member since ${new Date(member.since).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}</p>${pct ? `<div class="big">${pct}% off</div><p>Applied automatically at checkout</p>` : ''}</div>
+    v.innerHTML = codeBox() + `<div class="mcard"><small>${esc(S.name)} member</small><h3>${esc(member.name || 'Welcome back')}</h3><p>${esc(member.email)}</p><p>Member since ${new Date(member.since).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}</p>${pct ? `<div class="big">${pct}% off</div><p>Applied automatically at checkout</p>` : ''}</div>
     <h2 class="section">Your perks</h2><ul class="perks">${(M.perks || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul>${info}
     ${shareBlock()}<button class="link" type="button" id="leave" style="margin-top:14px">Remove membership from this phone</button>`;
   } else {
@@ -724,14 +759,41 @@ $('#view-members').addEventListener('submit', async e => {
   if (!name) { hint.textContent = 'Please add your first name.'; $('#j-name').focus(); return }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { hint.textContent = 'Please check your email address.'; $('#j-email').focus(); return }
   const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Joining…';
-  let existing = false;
+  let existing = false, token = '', verify = false;
   try {
-    if (API) { const r = await fetch(API + '/join', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, email, phone }) }); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'Could not join right now'); existing = !!d.existing }
-    member = { name, email, phone, since: Date.now() }; store('member', member);
+    if (API) { const r = await fetch(API + '/join', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, email, phone }) }); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'Could not join right now'); existing = !!d.existing; token = d.token || ''; verify = !!d.verify }
+    member = { name, email, phone, since: Date.now(), ...(token ? { token } : {}) }; store('member', member);
     renderAll(); toast(existing ? `Welcome back, ${name}! You're already a member, so your member prices are on.` : `Welcome, ${name}! Member prices are on.`, false);
+    if (verify) askCode(email);
+    else if (token) syncCard().then(ok => { if (ok) renderAll() });
   } catch (err) { hint.textContent = err.message; btn.disabled = false; btn.textContent = 'Join free' }
 });
+// An existing member on a new phone: the code we emailed brings their rewards card here.
+let codeFor = '';
+function askCode(email) { codeFor = email; if ($('#view-members').classList.contains('active')) renderMembers() }
+function codeBox() {
+  if (!codeFor || !isMember()) return '';
+  const email = codeFor;
+  return `<form class="join" id="code-box" novalidate style="margin-bottom:16px"><b>Bring your rewards card to this phone</b>
+    <p class="fine" style="text-align:left;margin:4px 0 0">We emailed a 6-digit code to ${esc(email)}. Enter it to bring your punches here. Your member prices already work.</p>
+    <label for="j-code">Code</label><input id="j-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
+    <button class="primary" type="submit" style="width:100%;margin-top:12px">Bring my card</button><p class="hint" id="code-hint" aria-live="polite"></p>
+    <button class="link" type="button" id="code-skip">Not now</button></form>`;
+}
+$('#view-members').addEventListener('submit', async e => {
+  if (e.target.id !== 'code-box') return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const hint = $('#code-hint'), btn = e.target.querySelector('button[type=submit]'); btn.disabled = true;
+  try {
+    const r = await fetch(API + '/join/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: member.email, code: $('#j-code').value }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.token) throw new Error(d.error || 'That code did not work');
+    member.token = d.token; store('member', member); codeFor = '';
+    await syncCard(); renderAll(); toast('Your rewards card is on this phone now.', false);
+  } catch (err) { hint.textContent = err.message + '.'; btn.disabled = false }
+}, true);
 $('#view-members').addEventListener('click', e => {
+  if (e.target.closest('#code-skip')) { codeFor = ''; renderMembers(); return }
   if (!e.target.closest('#leave')) return;
   member = null; try { localStorage.removeItem(KEY + 'member') } catch {} renderAll();
 });
@@ -782,7 +844,7 @@ function renderHelp() {
       : q('Picking up your order', `<p>Orders are picked up in store.${S.address ? ` Find us at ${esc(S.address)}.` : ''}${S.hours ? ` Hours: ${esc(S.hours)}.` : ''}</p>`),
     q('Deals and prices', `<p>Look out for <b>this week's drop</b> at the top of the shop, and items marked on sale.${M.enabled ? ' Members also get their own prices.' : ''}</p><p>You always pay the <b>single lowest price</b> you qualify for. Deals don't stack, and the cart always shows what you'll pay before you check out.</p>`),
     M.enabled ? q('Becoming a member', `<ol><li>Open the ${go('members', 'Members')} tab.</li><li>Enter your first name and email, then tap <b>Join free</b>.</li><li>Prices drop straight away${pct ? `: <b>${pct}% off</b> everything` : ''}, applied for you at checkout.</li></ol><p>New phone? Join again with the <b>same email</b> and your member prices come back. To sign out on this phone, tap <b>Remove membership from this phone</b> at the bottom of the Members tab.</p>`) : '',
-    R.enabled ? q('Rewards card', `<ul><li>Each order of <b>${whole(R.punchValue)} or more</b> earns one punch, however big the order (after discounts, not counting shipping).</li><li>Fill all <b>${R.punches}</b> punches for a <b>${esc(R.reward)}</b>.</li><li>Only paid orders count. Your card is in the ${go('rewards', 'Rewards')} tab.</li><li>When it's full, show that screen at the counter to claim your reward.</li></ul><p>The card is saved on this phone, so use the same phone and browser each time. Clearing your browser data resets it.</p>`) : '',
+    R.enabled ? q('Rewards card', `<ul><li>Each order of <b>${whole(R.punchValue)} or more</b> earns one punch, however big the order (after discounts, not counting shipping).</li><li>Fill all <b>${R.punches}</b> punches for a <b>${esc(R.reward)}</b>.</li><li>Only paid orders count. Your card is in the ${go('rewards', 'Rewards')} tab.</li><li>When it's full, show that screen at the counter to claim your reward.</li></ul>${live.cardsSynced ? `<p>Members' cards are saved to their membership. On a new phone, join again with the same email and your punches come back.</p>` : '<p>The card is saved on this phone, so use the same phone and browser each time. Clearing your browser data resets it.</p>'}`) : '',
     q('Share the shop with friends', `<p>At the bottom of the ${go('members', 'Members')} tab there's a QR code. A friend can point their phone camera at it to open the shop. Or tap <b>Share link</b> to send it in a text.</p>`),
     q('Put the app on your home screen', `<ul><li><b>iPhone (Safari):</b> tap the Share button, then <b>Add to Home Screen</b>.</li><li><b>Android (Chrome):</b> tap the ⋮ menu, then <b>Add to Home screen</b> or <b>Install app</b>.</li></ul><p>It opens like an app, with no app store needed.</p><p><button type="button" class="help-go" onclick="window.shopShowInstall && window.shopShowInstall()">Show me how on this phone</button></p>`),
   ].join('');
@@ -813,8 +875,8 @@ renderAll();
 if (API) {
   live = { drop: null, sales: {}, memberPercent: CFG.members?.percentOff ?? 0, photos: {} };
   fetch(API + '/store', { cache: 'no-store' }).then(r => r.json()).then(d => {
-    if (d && !d.error) live = { drop: d.drop || null, sales: d.sales || {}, memberPercent: d.memberPercent ?? live.memberPercent, photos: d.photos || {}, ordering: d.ordering || 'open' };
-  }).catch(() => {}).finally(renderAll);
+    if (d && !d.error) live = { drop: d.drop || null, sales: d.sales || {}, memberPercent: d.memberPercent ?? live.memberPercent, photos: d.photos || {}, ordering: d.ordering || 'open', cardsSynced: !!d.cardsSynced };
+  }).catch(() => {}).finally(() => { renderAll(); if (live.cardsSynced && !/checkout=/.test(location.search)) syncCard().then(ok => { if (ok) renderAll() }) });
 }
 // Coming back from Stripe checkout.
 const qs = new URLSearchParams(location.search);

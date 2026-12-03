@@ -2,14 +2,17 @@
 //
 // One copy of this Worker runs each shop. It:
 //   GET  /store            -> this week's drop, sale prices, member discount, product list (public)
-//   POST /join             -> adds a customer to the member list
+//   POST /join             -> adds a customer to the member list; returns the phone's member key
+//   POST /join/verify      -> Pro rewards: the emailed code that brings a member's card to a new phone
+//   POST /rewards          -> Pro rewards: the member's punch card, brought up to date from paid orders
+//   POST /rewards/claim    -> Pro rewards: staff mark a full card as claimed
 //   POST /checkout         -> builds a Stripe checkout page from the cart and returns its address
 //                             (max 5 checkouts an hour per shopper, 30 per network)
 //   POST /login            -> checks the owner password; says if they still need to pick their own
 //   POST /admin/password   -> sets the owner's own password (first sign-in) or changes it
 //   POST /admin/settings   -> saves the drop, sale prices and member discount (password required)
 //   GET  /admin/members    -> the member list (password required)
-//   POST /admin/member/remove -> deletes one member, e.g. when they ask (password required)
+//   POST /admin/member/remove -> deletes one member and their punch card, e.g. when they ask
 //   GET  /admin/stats      -> sales numbers for the owner, read from Stripe (password required)
 //   GET  /admin/orders     -> Pro: paid orders from the last 30 days, with ready / done status
 //   POST /admin/orders/status -> Pro: marks an order new, ready or done (body: id, status)
@@ -89,7 +92,7 @@ export default {
       if (GET && path === '/store') {
         const [settings, cfg, plan] = await Promise.all([getSettings(env), loadConfig(env).catch(() => null), getPlan(env).then(p => refreshPayments(env, p)).then(p => refreshPro(env, p))]);
         const products = cfg ? cfg.products.map(p => ({ id: p.id, name: p.name, category: p.category, price: p.price })) : [];
-        return json({ ...settings, memberPercent: settings.memberPercent ?? cfg?.members?.percentOff ?? 0, store: cfg ? { name: cfg.store?.name, brandColor: cfg.store?.brandColor } : null, products, ordering: ordering(plan) }, 200, { 'Cache-Control': 'no-store' });
+        return json({ ...settings, memberPercent: settings.memberPercent ?? cfg?.members?.percentOff ?? 0, store: cfg ? { name: cfg.store?.name, brandColor: cfg.store?.brandColor } : null, products, ordering: ordering(plan), cardsSynced: !!cfg && cardsSyncedFor(cfg, plan) }, 200, { 'Cache-Control': 'no-store' });
       }
 
       if (POST && path === '/join') {
@@ -98,9 +101,58 @@ export default {
         if (!name) return json({ error: 'Please add your first name' }, 400);
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return json({ error: 'Please check your email address' }, 400);
         const key = 'member:' + email, existing = await env.SHOP.get(key, 'json');
-        await env.SHOP.put(key, JSON.stringify({ name, email, phone: phone || existing?.phone || '', since: existing?.since || Date.now() }));
         // One membership per email: joining again with the same email just signs this phone in.
-        return json({ ok: true, existing: !!existing });
+        // Each member has a private key (token). A phone holding it can see and use the member's
+        // punch card. A brand-new member, or one who joined before cards were synced, gets it here.
+        const token = existing?.token || randomToken();
+        await env.SHOP.put(key, JSON.stringify({ ...(existing || {}), name, email, phone: phone || existing?.phone || '', since: existing?.since || Date.now(), token }));
+        if (!existing?.token) return json({ ok: true, existing: !!existing, token });
+        // Already a member with a key on another phone. Where cards are synced and email works, this
+        // phone proves it's them with a code sent to that email; otherwise it gets the key as before.
+        const [cfg, plan] = await Promise.all([loadConfig(env), getPlan(env).then(p => refreshPro(env, p))]);
+        if (cardsSyncedFor(cfg, plan) && env.RESEND_API_KEY) {
+          const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e6).padStart(6, '0');
+          await env.SHOP.put('verify:' + email, JSON.stringify({ code: await sha256(code), tries: 0 }), { expirationTtl: 15 * 60 });
+          await sendMail(env, cfg, { to: email, subject: `Your ${cfg.store?.name || 'shop'} code: ${code}`, html: `<p>Hi ${escHtml(name)},</p><p>Here's your code to bring your rewards card to your new phone:</p><p style="font-size:28px;font-weight:800;letter-spacing:6px">${code}</p><p>It works for 15 minutes. If you didn't ask for it, you can ignore this email.</p>` });
+          return json({ ok: true, existing: true, verify: true });
+        }
+        return json({ ok: true, existing: true, token });
+      }
+
+      if (POST && path === '/join/verify') {
+        const b = await request.json().catch(() => ({}));
+        const email = clean(b.email, LIMITS.email).toLowerCase(), code = clean(String(b.code ?? ''), 10).replace(/\D/g, '');
+        const v = email && await env.SHOP.get('verify:' + email, 'json');
+        if (!v) return json({ error: 'That code has expired. Join again to get a new one' }, 400);
+        if (v.tries >= 5) return json({ error: 'Too many tries. Join again to get a new code' }, 429);
+        if (!(await sameText(await sha256(code), v.code))) {
+          await env.SHOP.put('verify:' + email, JSON.stringify({ ...v, tries: v.tries + 1 }), { expirationTtl: 15 * 60 });
+          return json({ error: 'That code is not right. Check the email and try again' }, 400);
+        }
+        await env.SHOP.delete('verify:' + email);
+        const m = await env.SHOP.get('member:' + email, 'json');
+        if (!m?.token) return json({ error: 'Please join again' }, 400);
+        return json({ ok: true, token: m.token });
+      }
+
+      // Pro: the member's punch card, kept here so it follows them to a new phone.
+      if (POST && (path === '/rewards' || path === '/rewards/claim')) {
+        const b = await request.json().catch(() => ({}));
+        const email = clean(b.email, LIMITS.email).toLowerCase();
+        const [cfg, plan] = await Promise.all([loadConfig(env), getPlan(env).then(p => refreshPro(env, p))]);
+        if (!cardsSyncedFor(cfg, plan)) return json({ synced: false });
+        const m = email && await env.SHOP.get('member:' + email, 'json');
+        if (!m?.token || !(await sameText(String(b.token || ''), m.token))) return json({ error: 'Please join again on this phone', rejoin: true }, 403);
+        let card = await getCard(env, email, cfg, b.local);
+        if (path === '/rewards/claim') {
+          const P = cfg.rewards.punches || 10;
+          if (card.earned - card.claimed * P < P) return json({ error: 'This card is not full yet', card: cardView(card, cfg) }, 400);
+          card = { ...card, claimed: card.claimed + 1, claims: [{ at: Date.now() }, ...(card.claims || [])].slice(0, 50) };
+          await env.SHOP.put('card:' + email, JSON.stringify(card));
+          return json({ synced: true, card: cardView(card, cfg) });
+        }
+        card = await syncCard(env, email, cfg, plan, card);
+        return json({ synced: true, card: cardView(card, cfg) });
       }
 
       if (POST && path === '/checkout') return checkout(request, env, ctx);
@@ -422,7 +474,7 @@ export default {
         const b = await request.json().catch(() => ({}));
         const email = clean(b.email, LIMITS.email).toLowerCase();
         if (!email) return json({ error: 'No email given' }, 400);
-        await env.SHOP.delete('member:' + email);
+        await Promise.all([env.SHOP.delete('member:' + email), env.SHOP.delete('card:' + email), env.SHOP.delete('verify:' + email)]);
         return json({ ok: true });
       }
 
@@ -473,7 +525,12 @@ export default {
           cursor = page.list_complete ? null : page.cursor;
         } while (cursor);
         members.sort((a, b) => (b.since || 0) - (a.since || 0));
-        return json({ count: members.length, members }, 200, { 'Cache-Control': 'no-store' });
+        // Pro rewards: each member's punches and claims, for the owner app. Member keys never leave.
+        const [cfg, plan] = await Promise.all([loadConfig(env).catch(() => null), getPlan(env)]);
+        const synced = !!cfg && cardsSyncedFor(cfg, plan);
+        const cards = synced ? await Promise.all(members.map(m => env.SHOP.get('card:' + m.email, 'json'))) : [];
+        const out = members.map(({ token, ...m }, i) => cards[i] ? { ...m, card: cardView(cards[i], cfg) } : m);
+        return json({ count: out.length, members: out, cardsSynced: synced, punches: cfg?.rewards?.punches || 10 }, 200, { 'Cache-Control': 'no-store' });
       }
 
       return json({ error: 'Not found' }, 404);
@@ -734,6 +791,60 @@ async function emailOrderStatus(env, id, status) {
   await sendMail(env, cfg, { to, subject, html: `<p>Hi ${first},</p><p>${status === 'ready' ? 'Good news: your order is ready for pickup.' : 'Good news: your order is on its way.'}</p><ul>${items}</ul>${where}<p>Order #${escHtml(id.slice(-5).toUpperCase())}${S.phone ? ` · Questions? Call ${escHtml(S.phone)}` : ''}</p>` });
   return true;
 }
+
+// ---------- Pro: synced punch cards ----------
+// On Pro (and on shops Mars never activated, which keep every feature), a member's punch card lives
+// here under "card:<email>" instead of only on their phone. Punches come from paid Stripe orders
+// made with the member's email, so they can't be faked, and the card follows them to a new phone.
+// Rule, same as the app: one punch per order of at least rewards.punchValue (after discounts,
+// shipping not counted), however big the order.
+function cardsSyncedFor(cfg, plan) {
+  if (!cfg?.rewards?.enabled || !cfg?.members?.enabled) return false;
+  return !plan?.activatedAt || planState(plan).pro;
+}
+const CARD_SYNC_MS = 20e3, MIGRATE_MAX_CARDS = 3;
+const cardSyncedAt = new Map(); // email -> last Stripe check, per Worker instance (saves KV writes)
+async function getCard(env, email, cfg, local) {
+  const card = await env.SHOP.get('card:' + email, 'json');
+  if (card) return card;
+  // First time: bring over the card already on this phone, so nobody loses punches with the update.
+  // Capped, since a phone's own copy can't be checked.
+  const P = cfg.rewards.punches || 10, l = local && typeof local === 'object' ? local : {};
+  const earned = Math.max(0, Math.min(Math.floor(Number(l.earned) || 0), P * MIGRATE_MAX_CARDS));
+  const claimed = Math.max(0, Math.min(Math.floor(Number(l.claimed) || 0), Math.floor(earned / P)));
+  const ids = (Array.isArray(l.orders) ? l.orders : []).map(o => String(o?.key || o?.id || '')).filter(id => /^cs_/.test(id)).slice(0, 50);
+  const next = { earned, claimed, orders: ids.map(id => ({ id, at: 0, spent: 0, punches: 0, fromPhone: true })), claims: [], created: Date.now() };
+  await env.SHOP.put('card:' + email, JSON.stringify(next));
+  return next;
+}
+// Adds a punch for any paid order by this member that isn't on the card yet.
+async function syncCard(env, email, cfg, plan, card) {
+  if (!env.STRIPE_SECRET_KEY || Date.now() - (cardSyncedAt.get(email) || 0) < CARD_SYNC_MS) return card;
+  cardSyncedAt.set(email, Date.now());
+  const account = plan?.activatedAt ? plan.account : '';
+  if (plan?.activatedAt && !account) return card;
+  const m = await env.SHOP.get('member:' + email, 'json');
+  const since = Math.floor(Math.max(m?.since || 0, Date.now() - 365 * 864e5) / 1000) - 3600;
+  const q = new URLSearchParams({ status: 'complete', limit: '50', 'customer_details[email]': email, 'created[gte]': String(since) });
+  let sessions;
+  try { sessions = (await stripe(env, '/checkout/sessions?' + q, { account })).data || [] } catch { return card }
+  const have = new Set((card.orders || []).map(o => o.id)), value = Number(cfg.rewards.punchValue) || 20;
+  const fresh = sessions.filter(s => s.payment_status === 'paid' && s.metadata?.fulfilment && s.metadata?.member === 'yes' && !have.has(s.id))
+    .sort((a, b) => a.created - b.created)
+    .map(s => { const spent = (s.amount_subtotal || 0) / 100; return { id: s.id, at: s.created * 1000, spent, punches: spent + 1e-9 >= value ? 1 : 0 } });
+  if (!fresh.length) return card;
+  const next = { ...card, earned: card.earned + fresh.reduce((a, o) => a + o.punches, 0), orders: [...fresh.reverse(), ...(card.orders || [])].slice(0, 60) };
+  await env.SHOP.put('card:' + email, JSON.stringify(next));
+  return next;
+}
+// What the phone and owner app see.
+function cardView(card, cfg) {
+  const P = cfg?.rewards?.punches || 10, onCard = Math.max(0, card.earned - card.claimed * P);
+  return { earned: card.earned, claimed: card.claimed, onCard, full: onCard >= P, lastClaim: card.claims?.[0]?.at || 0,
+    orders: (card.orders || []).filter(o => !o.fromPhone).slice(0, 8).map(({ id, at, spent, punches }) => ({ id, at, spent, punches })) };
+}
+function randomToken() { return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24)))).replace(/[+/=]/g, c => ({ '+': '-', '/': '_', '=': '' }[c])) }
+async function sha256(text) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(x => x.toString(16).padStart(2, '0')).join('') }
 
 // ---------- Pro: order list ----------
 const ORDER_STATUS_KEY = 'order-status';
