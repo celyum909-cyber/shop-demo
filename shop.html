@@ -630,10 +630,16 @@ function finishOrder(o) {
   o.punch = earnPunches(o.key || o.id, o.spent, o.practice);
   lastOrder = o; cartView = 'done'; show('cart');
 }
+// Orders are changed or cancelled through the shop itself, by phone or in person.
+function changeOrderText() {
+  const tel = S.phone ? `<a style="white-space:nowrap" href="tel:${esc(S.phone.replace(/[^\d+]/g, ''))}">${esc(S.phone)}</a>` : '';
+  return `Need to change or cancel your order? ${tel ? `Call us at ${tel} or ask` : 'Ask'} at the counter, with your order number.`;
+}
 function doneHTML(o) {
   const pr = o.punch, R = CFG.rewards;
   return `<div class="done"><div class="tick">✓</div><h3>Order placed</h3><p>Order <b>${esc(o.id)}</b></p>
   <p>${o.fulfil === 'ship' ? "You'll get a receipt by email, and we'll let you know when it ships." : "We'll have it ready at the counter. Bring your order number."}</p>
+  ${o.practice ? '' : `<p class="fine">${changeOrderText()}</p>`}
   ${o.lines ? `<ul>${o.lines.map(l => { const p = byId[l.id]; return p ? `<li><span>${l.qty} × ${esc(p.name)}${p.sizes.length > 1 ? ' (' + esc(l.size) + ')' : ''}</span><span>${money(l.price * l.qty)}</span></li>` : '' }).join('')}<li><b>Total</b><b>${money(o.total)}</b></li></ul>` : ''}
   ${o.practice ? '<span class="tag">Practice order · no card charged</span>' : ''}
   ${R?.enabled && pr ? `<br><button class="earned" type="button" id="rewards-link">${pr.full ? `Card complete: you've earned a ${esc(R.reward)}!` : pr.earned > 0 ? `+1 punch · ${pr.now} of ${R.punches} on your card` : `Orders of ${whole(R.punchValue)} or more earn a punch`}</button>` : ''}
@@ -718,10 +724,11 @@ $('#view-members').addEventListener('submit', async e => {
   if (!name) { hint.textContent = 'Please add your first name.'; $('#j-name').focus(); return }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { hint.textContent = 'Please check your email address.'; $('#j-email').focus(); return }
   const btn = e.target.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Joining…';
+  let existing = false;
   try {
-    if (API) { const r = await fetch(API + '/join', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, email, phone }) }); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'Could not join right now') }
+    if (API) { const r = await fetch(API + '/join', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, email, phone }) }); const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'Could not join right now'); existing = !!d.existing }
     member = { name, email, phone, since: Date.now() }; store('member', member);
-    renderAll(); toast(`Welcome, ${name}! Member prices are on.`, false);
+    renderAll(); toast(existing ? `Welcome back, ${name}! You're already a member, so your member prices are on.` : `Welcome, ${name}! Member prices are on.`, false);
   } catch (err) { hint.textContent = err.message; btn.disabled = false; btn.textContent = 'Join free' }
 });
 $('#view-members').addEventListener('click', e => {
@@ -768,6 +775,7 @@ function renderHelp() {
   const q = (title, body, open) => `<details class="faq"${open ? ' open' : ''}><summary>${title}</summary><div class="body">${body}</div></details>`;
   const items = [
     q('Placing an order', `<ol><li>Tap any product in the ${go('shop', 'Shop')} tab.</li><li>Pick a size and how many you want, then tap <b>Add to cart</b>.</li><li>Open the ${go('cart', 'Cart')} tab, check everything, then tap <b>Checkout</b>.</li><li>Pay on the secure Stripe page. Your card details go to Stripe, never to the shop.</li><li>You come back to the app and see <b>Order placed</b> with your order number.</li></ol><p>Change amounts or remove items in the cart with the − and + buttons.</p>`, true),
+    q('Changing or cancelling an order', `<p>Once you've paid, the app can't change your order. To change or cancel it, contact the shop with your order number:</p><ul>${S.phone ? `<li><b>Call:</b> <a href="tel:${esc(S.phone.replace(/[^\d+]/g, ''))}">${esc(S.phone)}</a></li>` : ''}<li><b>In person:</b> at the counter${S.address ? `, ${esc(S.address)}` : ''}</li></ul>`),
     q('Sizes', `<p>Each product shows the sizes it comes in. Tap one before adding to your cart. Items like stickers or mugs are one size, so there's nothing to pick.</p><p>Not sure about fit? ${S.phone || S.email ? 'Ask us before you order (details at the bottom).' : 'Ask us in store before you order.'}</p>`),
     ship.enabled
       ? q('Pickup or shipping', `<p>In the cart, choose how you want your order:</p><ul><li><b>Pick up in store</b>: free.${S.address ? ` Collect it at ${esc(S.address)}.` : ''}${S.hours ? ` Hours: ${esc(S.hours)}.` : ''}</li><li><b>Ship to me</b>: ${money(ship.flat)} flat, anywhere in the US. You type your address on the payment page.</li></ul>`)

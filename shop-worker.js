@@ -98,8 +98,9 @@ export default {
         if (!name) return json({ error: 'Please add your first name' }, 400);
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return json({ error: 'Please check your email address' }, 400);
         const key = 'member:' + email, existing = await env.SHOP.get(key, 'json');
-        await env.SHOP.put(key, JSON.stringify({ name, email, phone, since: existing?.since || Date.now() }));
-        return json({ ok: true });
+        await env.SHOP.put(key, JSON.stringify({ name, email, phone: phone || existing?.phone || '', since: existing?.since || Date.now() }));
+        // One membership per email: joining again with the same email just signs this phone in.
+        return json({ ok: true, existing: !!existing });
       }
 
       if (POST && path === '/checkout') return checkout(request, env, ctx);
