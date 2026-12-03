@@ -4,6 +4,7 @@
 //   GET  /store            -> this week's drop, sale prices, member discount, product list (public)
 //   POST /join             -> adds a customer to the member list
 //   POST /checkout         -> builds a Stripe checkout page from the cart and returns its address
+//                             (max 5 checkouts an hour per shopper, 30 per network)
 //   POST /login            -> checks the owner password; says if they still need to pick their own
 //   POST /admin/password   -> sets the owner's own password (first sign-in) or changes it
 //   POST /admin/settings   -> saves the drop, sale prices and member discount (password required)
@@ -61,6 +62,11 @@ const LIMITS = { title: 80, note: 160, name: 40, email: 120, phone: 30 };
 // Photos: one per product (a new upload replaces the old one), JPG/PNG/WebP only,
 // 2 MB max each. owner.html shrinks photos to about 1200 px before sending, so most are 100-300 KB.
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+// Checkout limits, to stop spam and bots. A shopper is one phone (a random id the shop page keeps)
+// on one network. A whole network (e.g. a store's guest Wi-Fi) gets a higher cap, so many real
+// customers on the same Wi-Fi aren't blocked, but a bot faking new phone ids still is.
+const CHECKOUTS_PER_SHOPPER_PER_HOUR = 5;
+const CHECKOUTS_PER_NETWORK_PER_HOUR = 30;
 // Free tier and Pro subscription
 const DAY = 864e5;
 const DEFAULT_PRO_PRICE = 39; // dollars/month; a PRO_PRICE setting on the Worker overrides it
@@ -517,6 +523,10 @@ async function checkout(request, env, ctx) {
   }
   if (!n) return json({ error: 'Your cart is empty' }, 400);
 
+  // Spam limit: at most 5 checkouts an hour per shopper (and 30 per network).
+  const limit = await checkoutLimit(request, env, body);
+  if (limit) return json({ error: limit, limited: true }, 429);
+
   const ship = body.fulfilment === 'ship' && cfg.shipping?.enabled;
   const site = env.SITE_URL;
   const back = typeof body.returnUrl === 'string' && body.returnUrl.startsWith(site) ? body.returnUrl : site;
@@ -564,6 +574,22 @@ async function checkout(request, env, ctx) {
   ]);
   if (ctx?.waitUntil) ctx.waitUntil(bump); else await bump;
   return json({ url: session.url });
+}
+
+// Counts checkouts per shopper and per network in the current hour. Returns an error message
+// when a limit is reached, otherwise counts this checkout and returns ''.
+// Counts are in KV (per shop on the multi-shop Worker) and vanish after 2 hours.
+async function checkoutLimit(request, env, body) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const device = typeof body.device === 'string' && /^[\w-]{8,64}$/.test(body.device) ? body.device : 'none';
+  const hour = new Date().toISOString().slice(0, 13);
+  const netKey = `rl:checkout:net:${ip}:${hour}`, shopperKey = `rl:checkout:shopper:${ip}:${device}:${hour}`;
+  const [net, shopper] = (await Promise.all([env.SHOP.get(netKey), env.SHOP.get(shopperKey)])).map(v => Number(v) || 0);
+  if (shopper >= CHECKOUTS_PER_SHOPPER_PER_HOUR || net >= CHECKOUTS_PER_NETWORK_PER_HOUR)
+    return 'Too many checkouts in the last hour. Please wait a little while and try again, or call the shop';
+  const ttl = { expirationTtl: 2 * 3600 };
+  await Promise.all([env.SHOP.put(netKey, String(net + 1), ttl), env.SHOP.put(shopperKey, String(shopper + 1), ttl)]);
+  return '';
 }
 
 // Same rule as the app: the customer pays the single lowest price they qualify for. Deals don't stack.

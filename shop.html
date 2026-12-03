@@ -607,7 +607,7 @@ async function checkout(btn) {
   btn.textContent = 'Opening secure checkout…';
   try {
     const res = await fetch(API + '/checkout', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: cart.map(({ id, size, qty }) => ({ id, size, qty })), fulfilment: fulfil, memberEmail: isMember() ? member.email : '', returnUrl: location.href.split(/[?#]/)[0] }) });
+      body: JSON.stringify({ items: cart.map(({ id, size, qty }) => ({ id, size, qty })), fulfilment: fulfil, memberEmail: isMember() ? member.email : '', device: deviceId(), returnUrl: location.href.split(/[?#]/)[0] }) });
     const data = await res.json().catch(() => ({}));
     if (data.ordering) { live.ordering = data.ordering; renderAll(); return }
     if (!res.ok || !data.url) throw new Error(data.error || 'Checkout is unavailable right now');
@@ -615,8 +615,15 @@ async function checkout(btn) {
     location.href = data.url;
   } catch (err) {
     btn.disabled = false; btn.textContent = `Checkout · ${money(t.total)}`;
-    const n = $('#checkout-note'); n.textContent = err.message + '. Please try again.'; n.style.color = 'var(--accent-text)';
+    const n = $('#checkout-note'); n.textContent = err.message + (/try again/i.test(err.message) ? '.' : '. Please try again.'); n.style.color = 'var(--accent-text)';
   }
+}
+// A random id for this phone, so the checkout spam limit counts each shopper separately
+// even when several customers share the store's Wi-Fi.
+function deviceId() {
+  let id = load('device', '');
+  if (!/^[\w-]{8,64}$/.test(id)) { id = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36)); try { localStorage.setItem(KEY + 'device', JSON.stringify(id)) } catch {} }
+  return id;
 }
 function finishOrder(o) {
   cart = []; saveCart();
